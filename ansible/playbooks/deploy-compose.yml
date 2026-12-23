@@ -1,0 +1,401 @@
+---
+# playbooks/deploy-compose.yml
+#
+# Brings the Compose file versioned in Git onto the host.
+# BY DEFAULT IT APPLIES NOTHING: it clones, compares, shows the diff and notifies
+# only if something changed. To apply:  -e apply=true
+#
+# Required variables:
+#   service       name of the service in vars/services.yml   (e.g. whoami)
+#   target_host   host to deploy on                          (e.g. docker01)
+#
+# `dest` and `compose_path` are read from vars/services.yml.
+# They can still be forced on the command line for cases outside the map.
+#
+# Optional:
+#   apply         true to apply                      (default: false)
+#   restart       true for docker compose up -d      (default: same as apply)
+#
+# Safety:
+#   - the diff is masked with the `mask_secrets` filter (playbooks/filter_plugins/)
+#     before it reaches the job log and the notification: values of PASSWORD/SECRET/
+#     TOKEN/API_KEY, passwords inside URIs and private keys become ***. If the filter
+#     is missing, the playbook stops with an error instead of printing in clear.
+#   - backups on the host are created with mode 600 and the last 3 per file are kept.
+#
+# Check and rollback (only with apply=true):
+#   - after `docker compose up -d` it checks that every container is running/healthy
+#     and stable (files/compose_health.py). Default timeout 180 s; for slow services
+#     raise it with `health_timeout: 900` in the entry of vars/services.yml.
+#   - if compose fails or a container does not come back healthy: it puts back the
+#     files of the backup just taken, runs `docker compose up -d` again, checks again
+#     and notifies ROLLBACK with the highest priority. The play ends in error, so the
+#     job stays red.
+#   - mind this: the rollback restores the Compose file, not the data. If a database
+#     has already migrated its files to the new version, going back may not be enough.
+
+- name: Deploy a Compose project from Git, with health check and rollback
+  hosts: "{{ target_host }}"
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - "{{ playbook_dir }}/../vars/services.yml"
+
+  vars:
+    # Git server and group/namespace that hold one repository per service.
+    git_host: "{{ GIT_HOST | default(lookup('env', 'GIT_HOST'), true) }}"
+    git_group: "{{ GIT_GROUP | default(lookup('env', 'GIT_GROUP'), true) }}"
+    apply: false
+    restart: "{{ apply }}"
+    send_ntfy_in_check_mode: true
+
+    # entry of the map for this service/host pair
+    entry: >-
+      {{ deployments
+         | selectattr('service', 'equalto', service)
+         | selectattr('host', 'equalto', target_host)
+         | list | first | default({}) }}
+
+    repo_name: "{{ entry.repo | default(service) }}"
+    repo_branch: "{{ entry.branch | default('main') }}"
+    dest: "{{ entry.dest | default('') }}"
+    compose_path: "{{ entry.compose_path | default('') }}"
+    src_file: "{{ entry.src_file | default('') }}"
+    dest_file: "{{ entry.dest_file | default('') }}"
+
+    health_timeout_default: 180
+    health_timeout: "{{ entry.health_timeout | default(health_timeout_default) }}"
+    rollback_on_failure: true
+
+    workdir: "/tmp/deploy-{{ service }}"
+    src_dir: "{{ workdir }}{{ ('/' + compose_path) if compose_path else '' }}"
+
+    # Read-only deploy credentials (a GitLab deploy token, for example).
+    git_user: "{{ GIT_DEPLOY_USER | default(lookup('env', 'GIT_DEPLOY_USER'), true) }}"
+    git_token: "{{ GIT_DEPLOY_TOKEN | default(lookup('env', 'GIT_DEPLOY_TOKEN'), true) }}"
+
+    # ntfy is optional: leave NTFY_BASE_URL empty to skip notifications.
+    ntfy_base_url: "{{ NTFY_BASE_URL | default(lookup('env', 'NTFY_BASE_URL'), true) }}"
+    ntfy_token: "{{ NTFY_TOKEN | default(lookup('env', 'NTFY_TOKEN'), true) | default('', true) }}"
+    ntfy_topic_deploy: "{{ NTFY_TOPIC_DEPLOY | default(lookup('env', 'NTFY_TOPIC_DEPLOY'), true) | default('ops-deploy', true) }}"
+
+  tasks:
+
+    - name: Validate variables
+      assert:
+        that:
+          - service | default('', true) | length > 0
+          - dest | length > 0
+          - git_host | length > 0
+          - git_group | length > 0
+          - git_user | length > 0
+          - git_token | length > 0
+        fail_msg: >-
+          Something is missing. If `dest` is empty, the pair
+          service={{ service | default('?') }} / host={{ target_host | default('?') }}
+          is not in vars/services.yml: add it, or pass -e dest=/path.
+          GIT_HOST, GIT_GROUP, GIT_DEPLOY_USER and GIT_DEPLOY_TOKEN must be set.
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Show resolved target
+      debug:
+        msg: "{{ service }} (repo {{ repo_name }}) -> {{ target_host }}:{{ dest }}{{ ' (repo: ' ~ compose_path ~ ')' if compose_path else '' }}"
+
+    - name: Check destination directory
+      stat:
+        path: "{{ dest }}"
+      register: dest_stat
+      check_mode: false
+
+    - name: Fail if destination is missing
+      fail:
+        msg: "Directory {{ dest }} does not exist on {{ inventory_hostname }}"
+      when: not dest_stat.stat.exists
+
+    - name: Clean workdir
+      file:
+        path: "{{ workdir }}"
+        state: absent
+      check_mode: false
+
+    - name: Clone repository
+      # credentials from stdin: no token in the URL (it would end up in .git/config) nor in the arguments
+      shell: |
+        set -o pipefail
+        IFS= read -r DA_GIT_USER
+        IFS= read -r DA_GIT_TOKEN
+        export DA_GIT_USER DA_GIT_TOKEN
+        git -c credential.helper='!f(){ echo "username=$DA_GIT_USER"; echo "password=$DA_GIT_TOKEN"; };f' \
+          clone -q --depth 1 -b "{{ repo_branch }}" \
+          "https://{{ git_host }}/{{ git_group }}/{{ repo_name }}.git" "{{ workdir }}"
+      args:
+        executable: /bin/bash
+        stdin: "{{ git_user }}\n{{ git_token }}"
+      no_log: true
+      changed_when: true
+      check_mode: false
+
+    - name: Find compose files in repo
+      find:
+        paths: "{{ src_dir }}"
+        patterns: "{{ src_file if src_file else 'compose*.y*ml,docker-compose*.y*ml' }}"
+        recurse: false
+      register: repo_files
+      check_mode: false
+
+    - name: Fail if no compose found
+      fail:
+        msg: "No Compose file in {{ src_dir }} (pattern: {{ src_file | default('compose*', true) }})"
+      when: repo_files.matched == 0
+
+    - name: Build file mapping
+      set_fact:
+        file_map: >-
+          {{ repo_files.files | map(attribute='path')
+             | map('regex_replace', '^(.*)$', '\1')
+             | list }}
+
+    - name: Diff each file against the host
+      shell: |
+        set -o pipefail
+        src="{{ item }}"
+        name="{{ dest_file if (dest_file and repo_files.matched == 1) else '' }}"
+        [ -z "$name" ] && name="$(basename "$src")"
+        if [ -f "{{ dest }}/$name" ]; then
+          diff -u "{{ dest }}/$name" "$src" || true
+        else
+          echo "NEW: $name is not on the host"
+        fi
+      args:
+        executable: /bin/bash
+      loop: "{{ file_map }}"
+      loop_control:
+        label: "{{ item | basename }}"
+      register: diffs
+      changed_when: false
+      check_mode: false
+      no_log: true   # the raw diff can contain secrets: only the masked one is printed
+
+    - name: Set host drift flag
+      set_fact:
+        host_has_drift: "{{ diffs.results | map(attribute='stdout') | select('truthy') | list | length > 0 }}"
+        # masked here, once: the log and the notification below use only this version
+        host_diff_text: "{{ diffs.results | map(attribute='stdout') | select('truthy') | join('\n') | mask_secrets }}"
+
+    - name: Show differences
+      debug:
+        msg: "{{ host_diff_text.split('\n') if host_has_drift else ['no differences'] }}"
+
+    # ── apply, only with apply=true ────────────────────────────────────
+
+    - name: Deploy timestamp (name of the backups)
+      set_fact:
+        deploy_stamp: "{{ ansible_date_time.date | replace('-', '') }}-{{ ansible_date_time.time | replace(':', '') }}"
+      when: apply | bool and host_has_drift | bool
+
+    - name: Back up current files (600, keeps the last 3)
+      shell: |
+        src="{{ item }}"
+        name="{{ dest_file if (dest_file and repo_files.matched == 1) else '' }}"
+        [ -z "$name" ] && name="$(basename "$src")"
+        f="{{ dest }}/$name"
+        if [ -f "$f" ]; then
+          b="$f.bak-{{ deploy_stamp }}"
+          cp -a "$f" "$b" && chmod 600 "$b"
+          ls -1t -- "$f".bak-* 2>/dev/null | tail -n +4 | xargs -r -d '\n' rm -f --
+        fi
+      args:
+        executable: /bin/bash
+      loop: "{{ file_map }}"
+      loop_control:
+        label: "{{ item | basename }}"
+      when: apply | bool and host_has_drift | bool
+      changed_when: true
+
+    - name: Copy files from repo
+      shell: |
+        src="{{ item }}"
+        name="{{ dest_file if (dest_file and repo_files.matched == 1) else '' }}"
+        [ -z "$name" ] && name="$(basename "$src")"
+        if [ -f "{{ dest }}/$name" ]; then
+          # keeps mode and owner of the existing file
+          cat "$src" > "{{ dest }}/$name"
+        else
+          cp "$src" "{{ dest }}/$name" && chmod 644 "{{ dest }}/$name"
+        fi
+      args:
+        executable: /bin/bash
+      loop: "{{ file_map }}"
+      loop_control:
+        label: "{{ item | basename }}"
+      when: apply | bool and host_has_drift | bool
+      changed_when: true
+
+    - name: docker compose up -d
+      shell: cd "{{ dest }}" && docker compose up -d --quiet-pull
+      args:
+        executable: /bin/bash
+      register: compose_out
+      failed_when: false      # an error here leads to the rollback, it does not stop the play
+      when: apply | bool and restart | bool and host_has_drift | bool
+
+    - name: Container health check
+      script: "files/compose_health.py {{ dest | quote }} {{ health_timeout | int }}"
+      args:
+        executable: python3
+      register: health
+      failed_when: false
+      changed_when: false
+      when:
+        - apply | bool and restart | bool and host_has_drift | bool
+        - compose_out.rc | default(1) == 0
+
+    - name: Deploy outcome
+      set_fact:
+        deploy_state: >-
+          {{ 'n/a' if not (apply | bool and restart | bool and host_has_drift | bool)
+             else ('compose_ko' if compose_out.rc | default(1) != 0
+             else ('ok' if 'RESULT=OK' in (health.stdout | default('')) else 'health_ko')) }}
+
+    - name: Show health check
+      debug:
+        msg: "{{ ((health.stdout_lines | default([])) or ['(not run)']) | mask_secrets }}"
+      when: deploy_state != 'n/a'
+
+    # ── rollback: only if the deploy did not come back healthy ─────────
+
+    - name: "Rollback: restore the backed-up files"
+      shell: |
+        src="{{ item }}"
+        name="{{ dest_file if (dest_file and repo_files.matched == 1) else '' }}"
+        [ -z "$name" ] && name="$(basename "$src")"
+        f="{{ dest }}/$name"; b="$f.bak-{{ deploy_stamp }}"
+        if [ -f "$b" ]; then cat "$b" > "$f"; echo "restored $name"
+        else rm -f "$f"; echo "removed $name (it was new)"; fi
+      args:
+        executable: /bin/bash
+      loop: "{{ file_map }}"
+      loop_control:
+        label: "{{ item | basename }}"
+      when: deploy_state in ['compose_ko', 'health_ko'] and rollback_on_failure | bool
+
+    - name: "Rollback: docker compose up -d"
+      shell: cd "{{ dest }}" && docker compose up -d --quiet-pull
+      args:
+        executable: /bin/bash
+      register: rollback_out
+      failed_when: false
+      when: deploy_state in ['compose_ko', 'health_ko'] and rollback_on_failure | bool
+
+    - name: "Rollback: health check"
+      script: "files/compose_health.py {{ dest | quote }} {{ health_timeout | int }}"
+      args:
+        executable: python3
+      register: rollback_health
+      failed_when: false
+      changed_when: false
+      when:
+        - deploy_state in ['compose_ko', 'health_ko'] and rollback_on_failure | bool
+        - rollback_out.rc | default(1) == 0
+
+    - name: Final result
+      set_fact:
+        deploy_result: >-
+          {{ {'n/a': 'n/a', 'ok': 'OK'}[deploy_state]
+             if deploy_state in ['n/a', 'ok']
+             else ('FAILED' if not rollback_on_failure | bool
+             else ('ROLLBACK_OK' if 'RESULT=OK' in (rollback_health.stdout | default(''))
+             else 'ROLLBACK_FAILED')) }}
+
+    - name: Show compose output
+      debug:
+        msg: "{{ ((compose_out.stdout_lines | default([])) + (compose_out.stderr_lines | default([]))) | mask_secrets }}"
+      when: compose_out is defined and compose_out.stdout is defined
+
+    - name: Clean workdir
+      file:
+        path: "{{ workdir }}"
+        state: absent
+      check_mode: false
+
+    # ── notification: only if there is drift ───────────────────────────
+
+    - name: Build ntfy message
+      set_fact:
+        ntfy_deploy_body: |
+          Compose deploy — {{ service }}
+
+          Host: {{ inventory_hostname }}
+          Directory: {{ dest }}
+          Mode: {{ 'APPLIED' if apply | bool else 'check only' }}
+          Restart: {{ 'yes' if (apply | bool and restart | bool) else 'no' }}
+          {% if deploy_result != 'n/a' %}
+          Result: {{ deploy_result }}{% if deploy_state == 'compose_ko' %} (docker compose up failed){% elif deploy_state == 'health_ko' %} (containers not healthy after the deploy){% endif %}
+
+          Health check:
+          {{ (health.stdout | default('(not run: compose failed)')) | mask_secrets }}
+          {% if deploy_result in ['ROLLBACK_OK', 'ROLLBACK_FAILED'] %}
+          After the rollback:
+          {{ (rollback_health.stdout | default(rollback_out.stderr | default('(rollback compose failed)'))) | mask_secrets }}
+          {% endif %}
+          {% endif %}
+
+          Differences found:
+          {{ host_diff_text }}
+
+          {% if deploy_state == 'compose_ko' %}
+          Compose output:
+          {{ compose_out.stdout | mask_secrets }}
+          {{ compose_out.stderr | mask_secrets }}
+          {% endif %}
+      when: host_has_drift | bool
+
+    - name: Send ntfy notification
+      uri:
+        url: "{{ ntfy_base_url }}/{{ ntfy_topic_deploy }}"
+        method: POST
+        body: "{{ ntfy_deploy_body }}"
+        status_code: [200, 201, 202]
+        headers: >-
+          {{
+            {
+              'Title': ({'ROLLBACK_OK': '[ROLLBACK] ', 'ROLLBACK_FAILED': '[ROLLBACK FAILED] ',
+                         'FAILED': '[DEPLOY FAILED] '}.get(deploy_result,
+                         '[DEPLOY] ' if apply | bool else '[DRIFT] ')) ~ service ~ ' on ' ~ inventory_hostname,
+              'Priority': ('5' if deploy_result in ['ROLLBACK_OK', 'ROLLBACK_FAILED', 'FAILED']
+                           else ('4' if apply | bool else '3')),
+              'Tags': ('rotating_light,docker' if deploy_result in ['ROLLBACK_OK', 'ROLLBACK_FAILED', 'FAILED']
+                       else ('rocket,docker' if apply | bool else 'warning,docker'))
+            }
+            | combine(
+                {'Authorization': 'Bearer ' ~ ntfy_token}
+                if ntfy_token | length > 0 else {}
+              )
+          }}
+      delegate_to: localhost
+      become: false
+      when:
+        - host_has_drift | bool
+        - ntfy_base_url | length > 0
+        - not ansible_check_mode or send_ntfy_in_check_mode | bool
+
+    - name: Summary
+      debug:
+        msg: >-
+          {{ {'ROLLBACK_OK': 'ROLLBACK: the deploy did not come back healthy, the previous version was restored and is healthy.',
+              'ROLLBACK_FAILED': 'ROLLBACK FAILED: the previous version was restored but the containers are not healthy. Manual action needed.',
+              'FAILED': 'DEPLOY FAILED and rollback disabled: check by hand.'}[deploy_result]
+             if deploy_result in ['ROLLBACK_OK', 'ROLLBACK_FAILED', 'FAILED']
+             else 'APPLIED: files updated and containers healthy. Backups next to the originals (600, last 3).'
+             if (apply | bool and host_has_drift | bool)
+             else ('CHECK ONLY: differences found, not applied. To apply: -e apply=true'
+                   if host_has_drift | bool
+                   else 'Host aligned with the repository, nothing to do.') }}
+
+    - name: Report the failure to the job runner
+      fail:
+        msg: "Deploy of {{ service }} on {{ inventory_hostname }}: {{ deploy_result }}"
+      when: deploy_result in ['ROLLBACK_OK', 'ROLLBACK_FAILED', 'FAILED']

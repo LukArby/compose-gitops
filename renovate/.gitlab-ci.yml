@@ -1,0 +1,20 @@
+# Self-hosted Renovate on GitLab CI, from the official runner template.
+# Run it from a scheduled pipeline (weekly, for example) or by hand from the UI.
+# The job needs a CI/CD variable RENOVATE_TOKEN (a project or group access token
+# with api and write_repository scopes).
+include:
+  - remote: https://gitlab.com/renovate-bot/renovate-runner/-/raw/v27.0.0/templates/renovate.gitlab-ci.yml
+
+variables:
+  RENOVATE_ENDPOINT: $CI_API_V4_URL
+  RENOVATE_PLATFORM: gitlab
+  RENOVATE_CONFIG_FILE: config.js
+  LOG_LEVEL: info
+  # Explicit pin: it overrides the floating default of the template and makes the
+  # image trackable by Renovate itself (see customManagers in config.js).
+  CI_RENOVATE_IMAGE: ghcr.io/renovatebot/renovate:45.44.5
+
+renovate:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"

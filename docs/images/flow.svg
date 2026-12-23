@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470" role="img" aria-label="Flow: Renovate opens a merge request, the merge updates Git, the deploy playbook diffs, backs up, runs docker compose up and checks health; healthy means deployed, unhealthy means rollback">
+<style>.f{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.t{font-size:19px;font-weight:700;fill:#e6edf3}.s{font-size:13px;fill:#8b949e}.l{font-size:13px;fill:#8b949e}.h{font-size:14px;fill:#8b949e;letter-spacing:2px}</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8b949e"/></marker><pattern id="g" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#1c2430"/></pattern></defs>
+<rect width="1200" height="470" rx="14" fill="#0a0e13"/><rect width="1200" height="470" rx="14" fill="url(#g)"/>
+<rect x="1" y="1" width="1198" height="468" rx="14" fill="none" stroke="#30363d" stroke-width="2"/>
+<text x="40" y="50" class="f h">UPDATE</text><text x="170" y="266" class="f h">DEPLOY</text>
+<path d="M250 123.0L312 123.0" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M525 123.0L587 123.0" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#a)"/>
+<text x="557.5" y="114.0" text-anchor="middle" class="f l">merge</text>
+<path d="M695.0 166L695.0 216.0L145.0 216.0L145.0 287" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#a)"/>
+<text x="420.0" y="207.0" text-anchor="middle" class="f l">deploy-compose.yml  -e apply=true</text>
+<path d="M250 333.0L312 333.0" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M525 333.0L587 333.0" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#a)"/>
+<path d="M800 333.0L845 333.0L845 253.0L957 253.0" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#a)"/>
+<text x="904.5" y="244.0" text-anchor="middle" class="f l">RESULT=OK</text>
+<path d="M800 333.0L845 333.0L845 399.0L957 399.0" fill="none" stroke="#8b949e" stroke-width="2" marker-end="url(#a)"/>
+<text x="904.5" y="390.0" text-anchor="middle" class="f l">RESULT=FAIL</text>
+<rect x="40" y="80" width="210" height="86" rx="10" fill="#161b22" stroke="#30363d" stroke-width="2"/><rect x="40" y="90" width="4" height="66" fill="#56d4dd"/><text x="60" y="118" class="f t">Renovate</text><text x="60" y="142" class="f s">scheduled pipeline</text>
+<rect x="315" y="80" width="210" height="86" rx="10" fill="#161b22" stroke="#30363d" stroke-width="2"/><rect x="315" y="90" width="4" height="66" fill="#56d4dd"/><text x="335" y="118" class="f t">Merge request</text><text x="335" y="142" class="f s">grouped, labelled, reviewed</text>
+<rect x="590" y="80" width="210" height="86" rx="10" fill="#161b22" stroke="#30363d" stroke-width="2"/><rect x="590" y="90" width="4" height="66" fill="#56d4dd"/><text x="610" y="118" class="f t">Git main</text><text x="610" y="142" class="f s">one repository per service</text>
+<rect x="40" y="290" width="210" height="86" rx="10" fill="#161b22" stroke="#30363d" stroke-width="2"/><rect x="40" y="300" width="4" height="66" fill="#d29922"/><text x="60" y="328" class="f t">Diff + backup</text><text x="60" y="352" class="f s">secrets masked, last 3 kept</text>
+<rect x="315" y="290" width="210" height="86" rx="10" fill="#161b22" stroke="#30363d" stroke-width="2"/><rect x="315" y="300" width="4" height="66" fill="#d29922"/><text x="335" y="328" class="f t">docker compose up</text><text x="335" y="352" class="f s">on the target host</text>
+<rect x="590" y="290" width="210" height="86" rx="10" fill="#161b22" stroke="#30363d" stroke-width="2"/><rect x="590" y="300" width="4" height="66" fill="#d29922"/><text x="610" y="328" class="f t">Health check</text><text x="610" y="352" class="f s">healthy, stable, no crash loop</text>
+<rect x="960" y="210" width="200" height="86" rx="10" fill="#161b22" stroke="#30363d" stroke-width="2"/><rect x="960" y="220" width="4" height="66" fill="#3fb950"/><text x="980" y="248" class="f t">Deployed</text><text x="980" y="272" class="f s">job green, notification</text>
+<rect x="960" y="356" width="200" height="86" rx="10" fill="#161b22" stroke="#30363d" stroke-width="2"/><rect x="960" y="366" width="4" height="66" fill="#f85149"/><text x="980" y="394" class="f t">Rollback</text><text x="980" y="418" class="f s">file restored, job red</text>
+</svg>

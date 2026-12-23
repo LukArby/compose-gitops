@@ -1,0 +1,172 @@
+---
+# playbooks/check-drift.yml
+#
+# Checks EVERY deployment of vars/services.yml, read-only.
+# It never changes anything: there is no apply mode.
+#
+# For each service it clones the repository, compares the Compose file with the one
+# on the host and prints a summary. It notifies only if something is out of line.
+#
+# Usage: no variable is required. Optional:
+#   only_host   check a single host   (e.g. -e only_host=docker01)
+
+- name: Check that every Compose file on the hosts matches Git
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars_files:
+    - "{{ playbook_dir }}/../vars/services.yml"
+
+  vars:
+    git_host: "{{ GIT_HOST | default(lookup('env', 'GIT_HOST'), true) }}"
+    git_group: "{{ GIT_GROUP | default(lookup('env', 'GIT_GROUP'), true) }}"
+    only_host: ""
+
+    git_user: "{{ GIT_DEPLOY_USER | default(lookup('env', 'GIT_DEPLOY_USER'), true) }}"
+    git_token: "{{ GIT_DEPLOY_TOKEN | default(lookup('env', 'GIT_DEPLOY_TOKEN'), true) }}"
+
+    ntfy_base_url: "{{ NTFY_BASE_URL | default(lookup('env', 'NTFY_BASE_URL'), true) }}"
+    ntfy_token: "{{ NTFY_TOKEN | default(lookup('env', 'NTFY_TOKEN'), true) | default('', true) }}"
+    ntfy_topic_deploy: "{{ NTFY_TOPIC_DEPLOY | default(lookup('env', 'NTFY_TOPIC_DEPLOY'), true) | default('ops-deploy', true) }}"
+
+  tasks:
+
+    - name: Validate settings
+      ansible.builtin.assert:
+        that:
+          - git_host | length > 0
+          - git_group | length > 0
+          - git_user | length > 0
+          - git_token | length > 0
+        fail_msg: "Set GIT_HOST, GIT_GROUP, GIT_DEPLOY_USER and GIT_DEPLOY_TOKEN."
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Deployments expected on this host
+      ansible.builtin.set_fact:
+        my_deployments: >-
+          {{ deployments | selectattr('host', 'equalto', inventory_hostname) | list
+             if (only_host | length == 0 or only_host == inventory_hostname)
+             else [] }}
+
+    - name: Number of services to check
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: {{ my_deployments | length }} services"
+
+    - name: Check each service
+      ansible.builtin.shell: |
+        set -o pipefail
+        repo="{{ item.repo | default(item.service) }}"
+        sub="{{ item.compose_path | default('') }}"
+        srcf="{{ item.src_file | default('') }}"
+        destf="{{ item.dest_file | default('') }}"
+        dest="{{ item.dest }}"
+        wd="/tmp/check-{{ item.service }}-$$"
+
+        rm -rf "$wd"
+        # credentials from stdin, exported only for the git credential helper
+        IFS= read -r DA_GIT_USER
+        IFS= read -r DA_GIT_TOKEN
+        export DA_GIT_USER DA_GIT_TOKEN
+        if ! git -c credential.helper='!f(){ echo "username=$DA_GIT_USER"; echo "password=$DA_GIT_TOKEN"; };f' \
+             clone -q --depth 1 -b "{{ item.branch | default('main') }}" "https://{{ git_host }}/{{ git_group }}/$repo.git" "$wd" 2>/dev/null; then
+          echo "CLONE_ERROR"; rm -rf "$wd"; exit 0
+        fi
+
+        d="$wd"; [ -n "$sub" ] && d="$wd/$sub"
+        if [ -n "$srcf" ]; then
+          files="$d/$srcf"
+        else
+          files=$(find "$d" -maxdepth 1 \( -name 'compose*.y*ml' -o -name 'docker-compose*.y*ml' \) 2>/dev/null)
+        fi
+
+        if [ -z "$files" ]; then echo "NO_COMPOSE_FILE"; rm -rf "$wd"; exit 0; fi
+
+        drift=0
+        for f in $files; do
+          [ -f "$f" ] || { echo "MISSING_IN_REPO:$(basename "$f")"; drift=1; continue; }
+          name="$destf"; [ -z "$name" ] && name="$(basename "$f")"
+          if [ ! -f "$dest/$name" ]; then
+            echo "MISSING_ON_HOST:$name"; drift=1
+          elif ! diff -qB "$dest/$name" "$f" >/dev/null 2>&1; then
+            n=$(diff -B "$dest/$name" "$f" | grep -c '^[<>]')
+            echo "DIFFERS:$name:$n"; drift=1
+          fi
+        done
+        [ $drift -eq 0 ] && echo "OK"
+        rm -rf "$wd"
+      args:
+        executable: /bin/bash
+        stdin: "{{ git_user }}\n{{ git_token }}"
+      loop: "{{ my_deployments }}"
+      loop_control:
+        label: "{{ item.service }}"
+      register: checks
+      changed_when: false
+      no_log: true
+
+    - name: Result per service
+      ansible.builtin.debug:
+        msg: "{{ item.item.service }} ({{ item.item.dest }}): {{ item.stdout | default('?') | replace('\n', ' | ') }}"
+      loop: "{{ checks.results }}"
+      loop_control:
+        label: "{{ item.item.service }}"
+
+    - name: Count the ones out of line
+      ansible.builtin.set_fact:
+        bad_list: >-
+          {{ checks.results
+             | rejectattr('stdout', 'equalto', 'OK')
+             | map(attribute='item.service') | list }}
+        bad_detail: >-
+          {{ checks.results
+             | rejectattr('stdout', 'equalto', 'OK')
+             | map(attribute='stdout') | list }}
+
+    - name: Host summary
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}:
+          {{ (my_deployments | length) - (bad_list | length) }} aligned,
+          {{ bad_list | length }} to look at
+          {{ ('-> ' ~ (bad_list | join(', '))) if bad_list | length > 0 else '' }}
+
+    - name: Build the notification
+      ansible.builtin.set_fact:
+        ntfy_check_body: |
+          Compose check — {{ inventory_hostname }}
+
+          Services checked: {{ my_deployments | length }}
+          Aligned: {{ (my_deployments | length) - (bad_list | length) }}
+          To look at: {{ bad_list | length }}
+
+          {% for s in bad_list %}
+          - {{ s }}: {{ bad_detail[loop.index0] | replace('\n', ' | ') }}
+          {% endfor %}
+      when: bad_list | length > 0
+
+    - name: Send the notification
+      ansible.builtin.uri:
+        url: "{{ ntfy_base_url }}/{{ ntfy_topic_deploy }}"
+        method: POST
+        body: "{{ ntfy_check_body }}"
+        status_code: [200, 201, 202]
+        headers: >-
+          {{
+            {
+              'Title': '[CHECK] ' ~ (bad_list | length | string) ~ ' out of line on ' ~ inventory_hostname,
+              'Priority': '3',
+              'Tags': 'mag,docker'
+            }
+            | combine(
+                {'Authorization': 'Bearer ' ~ ntfy_token}
+                if ntfy_token | length > 0 else {}
+              )
+          }}
+      delegate_to: localhost
+      become: false
+      when:
+        - bad_list | length > 0
+        - ntfy_base_url | length > 0

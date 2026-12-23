@@ -1,0 +1,30 @@
+---
+# vars/services.yml  (copy this file to vars/services.yml and edit it)
+#
+# Map of the deployments: where each service runs and which repository it comes from.
+# Used by playbooks/deploy-compose.yml to get `dest` and `compose_path` from
+# `service` + `target_host`, and by playbooks/check-drift.yml to check everything.
+#
+# Fields:
+#   service         name of the service (and of its repository, unless `repo` is set)
+#   host            inventory name of the host it runs on
+#   dest            directory on the host
+#   repo            repository holding the Compose file   (optional, default: service)
+#   branch          branch of the repository              (optional, default: main)
+#   compose_path    subdirectory inside the repository    (optional, default: root)
+#   src_file        source file in the repository         (optional, default: compose*.y*ml)
+#   dest_file       name of the file on the host          (optional, default: as in the repo)
+#   health_timeout  seconds for the health check          (optional, default: 180)
+
+deployments:
+
+  # The plain case: one repository, one Compose file in its root.
+  - { service: whoami, host: docker01, dest: /srv/whoami }
+
+  # A slow starter: give the health check more time.
+  - { service: gitlab, host: docker01, dest: /srv/gitlab, health_timeout: 900 }
+
+  # One repository holding variants of the same stack: pick a subdirectory and a file,
+  # and give it the name the host expects.
+  - { service: monitoring-agent, repo: monitoring, host: docker02, dest: /srv/monitoring-agent,
+      compose_path: agent, src_file: docker-compose.agent.yml, dest_file: docker-compose.yml }

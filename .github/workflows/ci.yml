@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ansible
+        run: python3 -m pip install --user ansible-core
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Renovate config loads
+        run: node -e "const c=require('./renovate/config.js'); if(!c.packageRules.length) process.exit(1)"
+      - name: Diagrams are up to date
+        run: |
+          python3 tools/make_diagrams.py
+          git diff --exit-code docs/images
+      - name: Playbook syntax
+        working-directory: ansible
+        run: |
+          cp vars/services.example.yml vars/services.yml
+          ansible-playbook --syntax-check -e target_host=docker01 -e service=whoami playbooks/deploy-compose.yml
+          ansible-playbook --syntax-check playbooks/check-drift.yml
+          ansible-playbook playbooks/test-mask-secrets.yml
+          rm vars/services.yml
+      - name: Integration test
+        run: bash tests/integration.sh
