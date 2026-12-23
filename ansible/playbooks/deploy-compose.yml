@@ -134,9 +134,21 @@
       args:
         executable: /bin/bash
         stdin: "{{ git_user }}\n{{ git_token }}"
-      no_log: true
+      no_log: true            # the task carries the credentials on stdin
+      register: clone
+      failed_when: false      # reported by the next task, with the reason
       changed_when: true
       check_mode: false
+
+    - name: Fail if the clone failed
+      # git's own message says why (authentication, repository not found, DNS...).
+      # The credentials are not in it: they went through stdin, not the URL.
+      ansible.builtin.fail:
+        msg: >-
+          git clone of https://{{ git_host }}/{{ git_group }}/{{ repo_name }}.git
+          (branch {{ repo_branch }}) failed on {{ inventory_hostname }}:
+          {{ (clone.stderr | default('no error output', true)) | mask_secrets }}
+      when: clone.rc | default(1) != 0
 
     - name: Find compose files in repo
       find:

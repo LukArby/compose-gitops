@@ -69,4 +69,10 @@ out="$(ansible-playbook -i "$T/inv.ini" -e ansible_become=false playbooks/check-
 grep -q 'DIFFERS:compose.yaml' <<<"$out" || fail "drift not reported"
 grep -q 'nginx:1.26' "$T/dest/compose.yaml" || fail "drift check changed the host"
 
+echo "5. clone failure: the reason is shown, the credentials are not"
+out="$(GIT_GROUP=missing-group GIT_DEPLOY_TOKEN=fake-token-123 deploy)"
+grep -q 'git clone of https://git.example.com/missing-group/whoami.git' <<<"$out" || fail "clone failure not explained"
+grep -qi 'does not appear to be a git repository\|not found\|fatal' <<<"$out" || fail "git error not shown"
+! grep -q 'fake-token-123' <<<"$out" || fail "token printed"
+
 echo "integration: ok"
